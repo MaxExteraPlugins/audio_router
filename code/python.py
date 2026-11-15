@@ -12,7 +12,7 @@ from java import jclass
 __id__ = "audio_router"
 __name__ = "Audio Router"
 __description__ = "Принудительно устанавливает раздельные устройства звука и гибко управляет тишиной."
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 __author__ = "@itNotMax - @MaxExteraPlugins"
 __icon__ = "MaxExteraPluginsStickers/1"
 __min_version__ = "12.10.6"
