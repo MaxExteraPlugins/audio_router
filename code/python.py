@@ -12,7 +12,7 @@ from java import jclass
 __id__ = "audio_router"
 __name__ = "Audio Router"
 __description__ = "Принудительно устанавливает раздельные устройства звука и гибко управляет тишиной."
-__version__ = "1.8.4"
+__version__ = "1.8.5"
 __author__ = "@itNotMax - @MaxExteraPlugins"
 __icon__ = "MaxExteraPluginsStickers/1"
 __min_version__ = "12.10.6"
@@ -73,25 +73,37 @@ class AudioHardwareManager:
         return devices_list
 
     @classmethod
+    def _set_stream_muted(cls, am, stream_id: int, muted: bool):
+        try:
+            Build = jclass('android.os.Build$VERSION')
+            if int(Build.SDK_INT) >= 23:
+                # ADJUST_MUTE = -100, ADJUST_UNMUTE = 100
+                am.adjustStreamVolume(stream_id, -100 if muted else 100, 0)
+                return
+        except Exception:
+            pass
+        try:
+            if hasattr(am, 'setStreamMute'):
+                am.setStreamMute(stream_id, muted)
+            elif muted:
+                am.setStreamVolume(stream_id, 0, 0)
+        except Exception:
+            pass
+
+    @classmethod
     def apply_routing(cls, input_item: AudioDeviceItem, output_item: AudioDeviceItem, high_priority: bool, scoop_protection: bool, 
                       mute_master: bool, mute_vcs: bool, mute_video_notes: bool, mute_private_calls: bool, mute_group_calls: bool, mute_streams: bool):
         try:
             am = cls.get_manager()
-            
-            if hasattr(am, 'setStreamMute'):
-                if mute_master:
-                    if mute_private_calls: am.setStreamMute(0, True)
-                    if mute_group_calls: am.setStreamMute(0, True)
-                    if mute_vcs: am.setStreamMute(3, True)
-                    if mute_video_notes: am.setStreamMute(5, True)
-                    if mute_streams: am.setStreamMute(3, True)
-                else:
-                    for stream_id in [0, 2, 3, 5]:
-                        am.setStreamMute(stream_id, False)
+
+            if mute_master:
+                mute_calls = bool(mute_private_calls or mute_group_calls)
+                mute_media = bool(mute_vcs or mute_video_notes or mute_streams)
+                cls._set_stream_muted(am, 0, mute_calls)
+                cls._set_stream_muted(am, 3, mute_media)
             else:
-                if mute_master:
-                    if mute_private_calls or mute_group_calls: am.setStreamVolume(0, 0, 0)
-                    if mute_vcs or mute_streams: am.setStreamVolume(3, 0, 0)
+                for stream_id in (0, 2, 3, 5):
+                    cls._set_stream_muted(am, stream_id, False)
 
             if high_priority:
                 am.setMode(3)
@@ -120,9 +132,30 @@ class AudioHardwareManager:
                     am.setBluetoothScoOn(False)
             
             if target_out_dev:
-                if hasattr(am, 'setCommunicationDevice'):
-                    am.setCommunicationDevice(target_out_dev)
-                else:
+                routed = False
+                if hasattr(am, 'setCommunicationDevice') and hasattr(am, 'getAvailableCommunicationDevices'):
+                    try:
+                        avail = am.getAvailableCommunicationDevices()
+                        comm_dev = None
+                        if avail is not None:
+                            for i in range(avail.size()):
+                                cdev = avail.get(i)
+                                if cdev.getId() == target_out_dev.getId():
+                                    comm_dev = cdev
+                                    break
+                            if comm_dev is None:
+                                target_type = target_out_dev.getType()
+                                for i in range(avail.size()):
+                                    cdev = avail.get(i)
+                                    if cdev.getType() == target_type:
+                                        comm_dev = cdev
+                                        break
+                        if comm_dev is not None:
+                            am.setCommunicationDevice(comm_dev)
+                            routed = True
+                    except Exception:
+                        routed = False
+                if not routed:
                     if target_out_dev.getType() == 2:
                         am.setSpeakerphoneOn(True)
                     elif target_out_dev.getType() in {7, 8, 26}:
@@ -203,12 +236,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -233,19 +281,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -268,30 +325,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -347,7 +408,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -410,25 +471,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -509,26 +552,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -542,7 +567,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -557,7 +583,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -572,11 +598,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -584,7 +611,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -596,7 +622,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -637,7 +666,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -701,21 +730,22 @@ class AudioRouterPlugin(BasePlugin):
         self._author_helper = AuthorChannelHelper(self, icon_sticker="MaxExteraPluginsStickers/1")
         self._author_helper.on_load()
         self.refresh_devices()
-        self.apply_saved_routing()
+        if bool(self.get_setting("plugin_active_master", False)):
+            self.apply_saved_routing()
 
     def on_plugin_unload(self):
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
-        self.reset_to_system()
+        if bool(self.get_setting("plugin_active_master", False)):
+            self.reset_to_system()
 
     def reset_to_system(self):
         try:
             am = AudioHardwareManager.get_manager()
             if hasattr(am, 'clearCommunicationDevice'):
                 am.clearCommunicationDevice()
-            if hasattr(am, 'setStreamMute'):
-                for i in [0, 2, 3, 5]:
-                    am.setStreamMute(i, False)
+            for i in (0, 2, 3, 5):
+                AudioHardwareManager._set_stream_muted(am, i, False)
             am.setMode(0)
         except Exception:
             pass
@@ -797,8 +827,8 @@ class AudioRouterPlugin(BasePlugin):
                     pass
                 if activity is None:
                     try:
-                        from client_utils import get_current_fragment
-                        fragment = get_current_fragment()
+                        from client_utils import get_last_fragment
+                        fragment = get_last_fragment()
                         if fragment is not None:
                             activity = fragment.getParentActivity()
                     except Exception:
@@ -940,7 +970,7 @@ class AudioRouterPlugin(BasePlugin):
                 text="Микрофон записи (Ввод)",
                 default=default_in_idx,
                 items=inputs_ui,
-                icon="msg_audio",
+                icon="msg_voice_unmuted",
                 on_change=self._on_input_changed
             ),
             Selector(
@@ -948,7 +978,7 @@ class AudioRouterPlugin(BasePlugin):
                 text="Устройство воспроизведения (Вывод)",
                 default=default_out_idx,
                 items=outputs_ui,
-                icon="msg_speaker",
+                icon="msg_unmute",
                 on_change=self._on_output_changed
             ),
             Divider(),
